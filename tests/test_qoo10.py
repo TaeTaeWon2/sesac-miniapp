@@ -88,6 +88,10 @@ class Qoo10Tests(unittest.TestCase):
         next(button for button in app.button if button.label == "일본어로 검색").click().run()
         app.button(key=f"qoo10_url_summary_{item_id}_open").click().run()
         self.assertTrue(any("분석 50건" in caption.value for caption in app.caption))
+        self.assertEqual(
+            [button.proto.label for button in app.get("download_button")],
+            ["PDF 다운로드", "PPT 다운로드", "Excel 다운로드", "Word 다운로드"],
+        )
         self.assertTrue(any(link.proto.url == url for link in app.get("link_button")))
         app.button(key="qoo10_summary_1106927169_open").click().run()
         self.assertEqual(len(app.get("file_uploader")), 2)

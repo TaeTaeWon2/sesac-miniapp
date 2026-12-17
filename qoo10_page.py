@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import replace
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 from unicodedata import normalize
@@ -9,6 +10,7 @@ from unicodedata import normalize
 import streamlit as st
 
 from intake import BATCH_SIZE, CollectionMetadata, CommentRecord, guess_column, read_comment_file, records_from_dataframe
+from product_report import REPORT_FORMATS, ReportSection
 from qoo10 import (
     PERSONAS,
     REVIEW_SUMMARY_CHARACTER_LIMIT,
@@ -404,9 +406,9 @@ def _load_ranked_product_reviews(
         return None
 
 
-def _render_ranked_product_summary(brand: str, name: str, item_id: str, model, run_feature, *, section="qoo10_summary") -> None:
-    key_prefix = f"{section}_{item_id}"
-    result_key = f"{key_prefix}_result"
+def _render_ranked_product_summary(
+    brand: str, name: str, item_id: str, model, run_feature, *, section="qoo10_summary", catalog_ranking=False,
+) -> None:
     description = RANKED_PRODUCT_FEATURES.get(item_id)
     if description:
         source, *features = description
@@ -439,6 +441,18 @@ def _render_ranked_product_summary(brand: str, name: str, item_id: str, model, r
         st.markdown(f"[큐텐재팬 상품 페이지에서 리뷰 확인]({QOO10_PRODUCT_DETAIL}{item_id})")
     else:
         st.info("이 상품에 대해 미리 확인한 리뷰 요약이 없습니다.")
+    uploaded = _render_uploaded_review_analysis(brand, name, item_id, model, run_feature, section=section)
+    if item_id in PUBLIC_REVIEW_SUMMARIES or uploaded:
+        _render_product_report(
+            brand, name, item_id, source, features, uploaded, section=section, catalog_ranking=catalog_ranking,
+        )
+    else:
+        st.caption("리뷰 분석을 완료하면 보고서 초안을 내려받을 수 있습니다.")
+
+
+def _render_uploaded_review_analysis(brand, name, item_id, model, run_feature, *, section):
+    key_prefix = f"{section}_{item_id}"
+    result_key = f"{key_prefix}_result"
     st.caption("사용 권한이 있는 일본어 리뷰 파일을 올리면 최대 50건을 분석할 수 있습니다.")
     records = _load_ranked_product_reviews(
         item_id, f"{brand} {name}".strip(), key_prefix=section, for_summary=True,
@@ -487,6 +501,73 @@ def _render_ranked_product_summary(brand: str, name: str, item_id: str, model, r
         for label, count in stored[1][key]:
             st.text(f"• {label} · {count}건")
     st.caption("인기 요인은 업로드한 리뷰에서 추정한 내용입니다. 큐텐재팬의 순위 산정 근거와는 별개입니다.")
+    return len(records), stored[1]
+
+
+def _render_product_report(brand, name, item_id, source, features, uploaded, *, section, catalog_ranking=False):
+    rank = next((rank for rank, (_, _, code) in enumerate(SKINCARE_RANKING_PRODUCTS, 1) if code == item_id), None)
+    brand_rank = next((rank for rank, (value, _) in enumerate(SKINCARE_RANKING_BRANDS, 1) if value == brand), None)
+    overview = [
+        ("상품명", name), ("브랜드", brand or "확인 자료 없음"),
+        ("브랜드 국가", BRAND_COUNTRIES.get(brand, "확인 자료 없음")),
+        ("큐텐재팬 상품 번호", item_id),
+    ]
+    if rank and not catalog_ranking:
+        overview.append(("기초화장품 상품 순위", f"{rank}위 · {SKINCARE_RANKING_CHECKED_ON} 확인"))
+    elif item_id in CATALOG_SKINCARE_RANKS:
+        catalog_rank = CATALOG_SKINCARE_RANKS[item_id]
+        rank_text = f"{catalog_rank}위" if catalog_rank else f"공개 1~{CATALOG_RANKING_LIMIT}위에 없음"
+        overview.append(("기초화장품 상품 순위", f"{rank_text} · {CATALOG_RANKING_CHECKED_AT} 일본시간 확인"))
+    else:
+        overview.append(("기초화장품 상품 순위", "확인 자료 없음"))
+    if brand_rank:
+        overview.append(("스킨케어 브랜드 랭킹", f"{brand_rank}위 · {SKINCARE_RANKING_CHECKED_ON} 확인"))
+    sections = [
+        ReportSection("상품과 순위", ("항목", "내용"), tuple(overview)),
+        ReportSection("제품 특징", ("내용",), tuple((feature,) for feature in features) or (("등록된 제품 특징 없음",),)),
+    ]
+    notes = [
+        "랭킹과 저장된 리뷰 요약은 확인 시점의 자료입니다.",
+        "큐텐재팬 상품 랭킹은 판매 수량, 매출액, 서비스 포인트 등을 종합해 정합니다.",
+    ]
+    if item_id in PUBLIC_REVIEW_SUMMARIES:
+        checked_on, findings = PUBLIC_REVIEW_SUMMARIES[item_id]
+        total = sum(count for _, count, _ in findings)
+        sections.append(ReportSection("공개 리뷰 반응", ("반응", "건수", "요약"), findings))
+        notes.append(f"공개 리뷰 {total}건 · {checked_on} 확인 · 큐텐재팬 최신순 표본을 본문의 주된 반응 기준으로 분류했습니다.")
+        aspects = PUBLIC_REVIEW_ASPECTS.get(item_id)
+        if aspects:
+            sections.append(ReportSection("측면별 리뷰 반응", ("측면", "긍정", "부정", "중립", "요약"), aspects))
+            notes.append("한 리뷰가 여러 측면에 포함될 수 있으며, 언급이 없는 측면은 집계에서 제외했습니다.")
+    if uploaded:
+        size, summary = uploaded
+        rows = []
+        for key, label in (("strengths", "장점"), ("drawbacks", "단점"), ("popularity_factors", "인기 요인 추정")):
+            rows.extend((label, count, finding) for finding, count in summary[key])
+        sections.append(ReportSection(
+            "업로드한 리뷰 분석", ("항목", "언급 건수", "요약"),
+            tuple(rows) or (("결과", "", "뚜렷한 공통 반응을 찾지 못했습니다."),),
+        ))
+        notes.append(f"업로드한 리뷰 {size}건을 분석했습니다. 인기 요인은 해당 리뷰 표본에서 추정했습니다.")
+    sources = [
+        ("큐텐재팬 상품 및 리뷰", f"{QOO10_PRODUCT_DETAIL}{item_id}"),
+        ("기초화장품 상품 랭킹", SKINCARE_RANKING_URL),
+        ("스킨케어 브랜드 랭킹", SKINCARE_BRAND_RANKING_URL),
+    ]
+    if features:
+        sources.insert(1, ("제품 특징 출처", source))
+    sections.extend((
+        ReportSection("자료 범위", ("내용",), tuple((note,) for note in notes)),
+        ReportSection("출처", ("자료", "링크"), tuple(sources)),
+    ))
+    st.subheader("보고서 초안 다운로드")
+    with st.container(horizontal=True, gap="small"):
+        for label, extension, mime, render in REPORT_FORMATS:
+            st.download_button(
+                f"{label} 다운로드", data=partial(render, tuple(sections)),
+                file_name=f"큐텐재팬_상품보고서_{item_id}.{extension}", mime=mime,
+                key=f"{section}_{item_id}_report_{extension}", on_click="ignore",
+            )
 
 
 def _close_summary(key_prefix: str) -> None:
@@ -502,7 +583,7 @@ def _toggle_ranked_summary(key_prefix: str) -> None:
         st.session_state[opened_key] = True
 
 
-def _render_product_row(item_id, label, url, model, run_feature, *, section="qoo10_summary") -> None:
+def _render_product_row(item_id, label, url, model, run_feature, *, section="qoo10_summary", catalog_ranking=False) -> None:
     key_prefix = f"{section}_{item_id}"
     opened_key = f"{key_prefix}_opened"
     with st.container(horizontal=True, gap="small", vertical_alignment="center"):
@@ -513,7 +594,9 @@ def _render_product_row(item_id, label, url, model, run_feature, *, section="qoo
         )
     if st.session_state.get(opened_key):
         brand, name = SKINCARE_PRODUCTS_BY_ID.get(item_id, ("", f"큐텐재팬 상품 {item_id}"))
-        _render_ranked_product_summary(brand, name, item_id, model, run_feature, section=section)
+        _render_ranked_product_summary(
+            brand, name, item_id, model, run_feature, section=section, catalog_ranking=catalog_ranking,
+        )
 
 
 def _render_skincare_rankings(model, run_feature) -> None:
@@ -598,7 +681,9 @@ def _render_catalog_results(products, model, run_feature) -> None:
     for brand, name, item_id in products:
         rank = CATALOG_SKINCARE_RANKS.get(item_id)
         label = f"{rank}위 · {brand} · {name}" if rank else f"{brand} · {name}"
-        _render_product_row(item_id, label, f"{QOO10_PRODUCT_DETAIL}{item_id}", model, run_feature)
+        _render_product_row(
+            item_id, label, f"{QOO10_PRODUCT_DETAIL}{item_id}", model, run_feature, catalog_ranking=True,
+        )
         if item_id not in CATALOG_SKINCARE_RANKS:
             st.caption("공식 순위 확인 자료 없음")
         elif rank is None:
