@@ -1,6 +1,7 @@
 """Streamlit Qoo10 상품 검색 및 리뷰 분석 데모."""
 
 import json
+import os
 from dataclasses import replace
 from functools import partial
 from hashlib import sha256
@@ -8,6 +9,7 @@ from pathlib import Path
 from unicodedata import normalize
 
 import streamlit as st
+from openai import APIError
 
 from intake import BATCH_SIZE, CollectionMetadata, CommentRecord, guess_column, read_comment_file, records_from_dataframe
 from product_report import REPORT_FORMATS, ReportSection
@@ -16,6 +18,7 @@ from qoo10 import (
     REVIEW_SUMMARY_CHARACTER_LIMIT,
     Listing,
     analyze_reviews,
+    answer_guide_question,
     group_listings,
     persona_result,
     product_id,
@@ -832,6 +835,52 @@ def _render_topics(title, topics, review_count, sample_mode) -> None:
                 st.link_button("출처 판매글 열기", topic.evidence.source_url)
 
 
+def _render_guide_qa(model: str) -> None:
+    st.divider()
+    st.subheader("앱 사용 안내에 질문하기")
+    with st.form("qoo10_guide_qa"):
+        question = st.text_input(
+            "사용 안내 질문",
+            placeholder="‘스킨케어’를 일본어로 어떻게 검색해?",
+            max_chars=500,
+        ).strip()
+        submitted = st.form_submit_button("질문하기")
+
+    state_key = "qoo10_guide_result"
+    if submitted:
+        st.session_state.pop(state_key, None)
+        api_key = os.getenv("UPSTAGE_API_KEY", "")
+        db_url = os.getenv("SUPABASE_DB_URL", "")
+        if not question:
+            st.warning("사용 안내에 물어볼 질문을 입력해 주세요.")
+        elif not api_key.strip() or not db_url.strip():
+            st.warning("사용 안내 검색에 필요한 설정을 확인해 주세요.")
+        else:
+            try:
+                with st.spinner("사용 안내에서 근거를 찾고 있습니다."):
+                    result = answer_guide_question(question, model=model, db_url=db_url, api_key=api_key)
+            except (APIError, RuntimeError, ValueError):
+                st.error("사용 안내를 조회하지 못했습니다. 잠시 뒤 다시 시도해 주세요.")
+            else:
+                st.session_state[state_key] = (question, result)
+
+    if state_key not in st.session_state:
+        return
+    answered_question, result = st.session_state[state_key]
+    st.caption(f"질문 · {answered_question}")
+    if result is None:
+        st.warning("확인 불가")
+        st.info("사용 안내 문서에서 근거를 찾지 못했습니다. 최신 상품 정보는 큐텐재팬 공식 페이지에서 확인해 주세요.")
+        return
+
+    answer, evidence = result
+    st.success(answer)
+    st.markdown("**근거 문단**")
+    for chunk in evidence:
+        st.markdown(f"**문단 {chunk.paragraph_number}**")
+        st.text(chunk.text)
+
+
 def render_qoo10_page(*, model, run_feature, assignment_only: bool = False) -> None:
     st.title("큐텐재팬 스킨케어 상품 찾기" if assignment_only else "Qoo10 상품 분석")
     if assignment_only:
@@ -839,6 +888,7 @@ def render_qoo10_page(*, model, run_feature, assignment_only: bool = False) -> N
     _render_product_url(model, run_feature)
     _render_search(model, run_feature, assignment_only=assignment_only)
     if assignment_only:
+        _render_guide_qa(model)
         return
 
     st.divider()
